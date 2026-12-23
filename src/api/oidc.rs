@@ -127,7 +127,19 @@ pub(super) fn request_base(api_domain: &str, headers: &HeaderMap) -> String {
         .and_then(|v| v.to_str().ok())
         .filter(|p| *p == "http" || *p == "https")
         .unwrap_or("http");
-    format!("{proto}://{host}")
+    let prefix = headers
+        .get("x-forwarded-prefix")
+        .and_then(|v| v.to_str().ok())
+        .map(|p| p.trim().trim_end_matches('/'))
+        .filter(|p| {
+            p.len() <= 128
+                && p.starts_with('/')
+                && !p.contains("..")
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+        })
+        .unwrap_or("");
+    format!("{proto}://{host}{prefix}")
 }
 
 pub async fn auth_start(
@@ -672,4 +684,22 @@ async fn ensure_user(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Failed to create OIDC user".to_owned())?;
     Ok(user)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_base;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn request_base_appends_safe_proxy_prefix() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("goalson.top"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.insert("x-forwarded-prefix", HeaderValue::from_static("/rd/"));
+        assert_eq!(request_base("", &headers), "https://goalson.top/rd");
+
+        headers.insert("x-forwarded-prefix", HeaderValue::from_static("/bad/../path"));
+        assert_eq!(request_base("", &headers), "https://goalson.top");
+    }
 }

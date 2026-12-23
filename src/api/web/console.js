@@ -1,6 +1,16 @@
 'use strict';
 (function () {
   var app = document.getElementById('app');
+  // Resolve the console mount point ('' at the site root, '/rd' behind a path prefix)
+  // from the script URL so the same assets work both standalone and behind nginx.
+  var API_BASE = (function () {
+    try {
+      var script = document.currentScript || document.querySelector('script[src$="console.js"]');
+      if (!script) return '';
+      var p = new URL(script.src, window.location.href).pathname;
+      return p.replace(/\/assets\/console\.js$/, '');
+    } catch (e) { return ''; }
+  })();
   var TOKEN_KEY = 'rd_admin_token';
   var S = { token: localStorage.getItem(TOKEN_KEY) || '', me: null, route: 'overview', users: [], groups: [], book: null, deviceQ: { search: '', online: '' }, auditQ: { search: '', typ: '' } };
   var NAV = [
@@ -39,7 +49,7 @@
     if (S.token) headers.Authorization = 'Bearer ' + S.token;
     var init = { method: opts.method || 'GET', headers: headers };
     if (opts.body !== undefined) init.body = JSON.stringify(opts.body);
-    return fetch(path, init).then(function (res) {
+    return fetch(API_BASE + path, init).then(function (res) {
       return res.text().then(function (text) {
         var data = {};
         try { data = text ? JSON.parse(text) : {}; } catch (e) { data = {}; }
