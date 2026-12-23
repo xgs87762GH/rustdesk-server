@@ -8,7 +8,7 @@ name: build
 # DOCKER_HUB_PASSWORD is a token you should create under "account settings / security" with read/write access
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 on:
@@ -210,13 +210,14 @@ jobs:
       - name: Create Release (${{ matrix.job.os }} - (${{ matrix.job.name }})
         uses: softprops/action-gh-release@v1
         with:
-          draft: true
+          draft: false
           files: ${{ matrix.job.name }}/rustdesk-server-${{ matrix.job.os }}-${{ matrix.job.name }}${{ matrix.job.suffix }}.zip
             
   # docker build and push of single-arch images
   docker:
 
     name: Docker push - ${{ matrix.job.name }}
+    if: github.repository == 'rustdesk/rustdesk-server'
     needs: build
     runs-on: ubuntu-22.04
     strategy:
@@ -386,6 +387,7 @@ jobs:
   docker-classic:
 
     name: Docker push - ${{ matrix.job.name }}
+    if: github.repository == 'rustdesk/rustdesk-server'
     needs: build
     runs-on: ubuntu-22.04
     strategy:
