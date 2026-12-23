@@ -57,6 +57,9 @@ API admin user created: admin / <password> (change this password after first log
 node scripts/auth-smoke.mjs
 node scripts/oidc-smoke.mjs
 node scripts/console-smoke.mjs
+node scripts/ldap-smoke.mjs
 ```
+
+`ldap-smoke.mjs` 使用内置的模拟 LDAP 服务覆盖绑定、搜索、密码校验、重名用户和过滤器注入防护。
 
 单元测试：`cargo test --lib`。
