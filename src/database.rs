@@ -35,7 +35,7 @@ pub struct Database {
     pool: Pool,
 }
 
-#[derive(Default)]
+#[derive(Default, sqlx::FromRow)]
 pub struct Peer {
     pub guid: Vec<u8>,
     pub id: String,
@@ -68,7 +68,7 @@ impl Database {
     }
 
     async fn create_tables(&self) -> ResultType<()> {
-        sqlx::query!(
+        sqlx::query(
             "
             create table if not exists peer (
                 guid blob primary key not null,
@@ -93,11 +93,10 @@ impl Database {
     }
 
     pub async fn get_peer(&self, id: &str) -> ResultType<Option<Peer>> {
-        Ok(sqlx::query_as!(
-            Peer,
+        Ok(sqlx::query_as::<_, Peer>(
             "select guid, id, uuid, pk, user, status, info from peer where id = ?",
-            id
         )
+        .bind(id)
         .fetch_optional(self.pool.get().await?.deref_mut())
         .await?)
     }
@@ -110,14 +109,14 @@ impl Database {
         info: &str,
     ) -> ResultType<Vec<u8>> {
         let guid = uuid::Uuid::new_v4().as_bytes().to_vec();
-        sqlx::query!(
+        sqlx::query(
             "insert into peer(guid, id, uuid, pk, info) values(?, ?, ?, ?, ?)",
-            guid,
-            id,
-            uuid,
-            pk,
-            info
         )
+        .bind(&guid)
+        .bind(id)
+        .bind(uuid)
+        .bind(pk)
+        .bind(info)
         .execute(self.pool.get().await?.deref_mut())
         .await?;
         Ok(guid)
@@ -130,13 +129,13 @@ impl Database {
         pk: &[u8],
         info: &str,
     ) -> ResultType<()> {
-        sqlx::query!(
+        sqlx::query(
             "update peer set id=?, pk=?, info=? where guid=?",
-            id,
-            pk,
-            info,
-            guid
         )
+        .bind(id)
+        .bind(pk)
+        .bind(info)
+        .bind(guid)
         .execute(self.pool.get().await?.deref_mut())
         .await?;
         Ok(())

@@ -36,7 +36,7 @@ use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    sync::Arc,
+    sync::{Arc, OnceLock, RwLock},
     time::Instant,
 };
 
@@ -58,6 +58,41 @@ type Sender = mpsc::UnboundedSender<Data>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
+static API_RELAY_SERVERS: OnceLock<RwLock<RelayServers>> = OnceLock::new();
+
+pub(crate) fn set_api_relay_servers(servers: RelayServers) {
+    let store = match API_RELAY_SERVERS.get() {
+        Some(lock) => lock,
+        None => {
+            let lock = API_RELAY_SERVERS.get_or_init(|| RwLock::new(servers));
+            return;
+        }
+    };
+    match store.write() {
+        Ok(mut guard) => *guard = servers,
+        Err(poisoned) => *poisoned.into_inner() = servers,
+    }
+}
+
+fn api_relay_servers() -> RelayServers {
+    let Some(lock) = API_RELAY_SERVERS.get() else {
+        return Vec::new();
+    };
+    match lock.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+fn active_relay_servers(cli: &RelayServers) -> RelayServers {
+    let api = api_relay_servers();
+    if api.is_empty() {
+        cli.clone()
+    } else {
+        api
+    }
+}
+
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
 const MAX_RELAY_UUID_LEN: usize = 128;
@@ -235,6 +270,7 @@ impl RendezvousServer {
             listener2.local_addr()?
         );
         log::info!("Listening on websocket {}", listener3.local_addr()?);
+        crate::api::spawn_from_args()?;
         log::info!("MAX_MESSAGE_KB={}", *MAX_MESSAGE >> 10);
         let test_addr = get_arg("TEST_HBBS");
         if get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y" {
@@ -1022,13 +1058,14 @@ impl RendezvousServer {
     }
 
     fn get_relay_server(&self, _pa: IpAddr, _pb: IpAddr) -> String {
-        if self.relay_servers.is_empty() {
+        let servers = active_relay_servers(self.relay_servers.as_ref());
+        if servers.is_empty() {
             return "".to_owned();
-        } else if self.relay_servers.len() == 1 {
-            return self.relay_servers[0].clone();
+        } else if servers.len() == 1 {
+            return servers[0].clone();
         }
-        let i = ROTATION_RELAY_SERVER.fetch_add(1, Ordering::SeqCst) % self.relay_servers.len();
-        self.relay_servers[i].clone()
+        let i = ROTATION_RELAY_SERVER.fetch_add(1, Ordering::SeqCst) % servers.len();
+        servers[i].clone()
     }
 
     async fn check_cmd(&self, cmd: &str) -> String {
@@ -1504,6 +1541,15 @@ async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_relay_servers_override_cli_until_cleared() {
+        let cli = vec!["cli.example:21117".to_owned()];
+        set_api_relay_servers(vec!["api.example:21117".to_owned()]);
+        assert_eq!(active_relay_servers(&cli), vec!["api.example:21117".to_owned()]);
+        set_api_relay_servers(Vec::new());
+        assert_eq!(active_relay_servers(&cli), cli);
+    }
 
     #[test]
     fn max_message_kb_falls_back_to_default_and_is_capped() {

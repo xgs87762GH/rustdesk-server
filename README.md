@@ -8,6 +8,8 @@
 
 [**Configuration & environment variables**](docs/environment-variables.md)
 
+[**Control plane API & web console**](docs/control-plane.md)
+
 [**FAQ**](https://github.com/rustdesk/rustdesk/wiki/FAQ)
 
 [**How to migrate OSS to Pro**](https://rustdesk.com/docs/en/self-host/rustdesk-server-pro/installscript/#convert-from-open-source)

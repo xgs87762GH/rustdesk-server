@@ -53,6 +53,11 @@ local-ip-address = "0.5.1"
 dns-lookup = "1.0.8"
 ping = "0.4.0"
 flate2 = "1.0"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+url = "2"
+ldap3 = "0.11"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 # https://github.com/rustdesk/rustdesk-server-pro/issues/189, using native-tls for better tls support
@@ -63,6 +68,10 @@ reqwest = { version = "0.12", features = ["blocking", "socks", "json", "rustls-t
 
 [build-dependencies]
 hbb_common = { path = "libs/hbb_common" }
+# sqlx-macros 0.6 uses syn 1 with default-features disabled and only the "full"
+# feature, which does not enable syn's parser. Enable the syn 1 parser features
+# explicitly so feature unification covers the proc-macro build.
+syn = { version = "1.0", default-features = false, features = ["derive", "parsing", "printing", "clone-impls", "proc-macro", "full"] }
 
 [workspace]
 members = ["libs/hbb_common"]
