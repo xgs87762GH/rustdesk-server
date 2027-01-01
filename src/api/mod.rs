@@ -10,7 +10,7 @@ use axum::{
     body::Bytes,
     extract::ConnectInfo,
     http::{
-        header::{AUTHORIZATION, CONTENT_TYPE},
+        header::{self, AUTHORIZATION, CONTENT_TYPE},
         HeaderValue, Method, Request, StatusCode,
     },
     middleware::Next,
@@ -28,7 +28,43 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use http_body::Body as HttpBody;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+
+/// Hard cap on request body size for every API route. axum 0.5's `Bytes`
+/// extractor has no built-in limit, so an unauthenticated endpoint could
+/// otherwise be forced to buffer an unbounded body in memory.
+async fn limit_body_size(
+    mut req: Request<axum::body::Body>,
+    next: Next<axum::body::Body>,
+) -> Response {
+    const MAX: usize = 4 * 1024 * 1024;
+    if let Some(len) = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if len > MAX {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "Payload too large").into_response();
+        }
+    }
+    let mut body = std::mem::replace(req.body_mut(), axum::body::Body::empty());
+    let mut buf = Vec::new();
+    while let Some(frame) = HttpBody::data(&mut body).await {
+        match frame {
+            Ok(chunk) => {
+                if buf.len().saturating_add(chunk.len()) > MAX {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, "Payload too large").into_response();
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Err(_) => return (StatusCode::BAD_REQUEST, "Invalid request body").into_response(),
+        }
+    }
+    *req.body_mut() = axum::body::Body::from(buf);
+    next.run(req).await
+}
 
 /// Optional CORS whitelist for cross-origin console deployments, e.g.
 /// `RUSTDESK_API_CORS_ORIGINS=https://console.example.com,https://rd.example.com`
@@ -92,17 +128,28 @@ async fn sanitize_forwarded_ip(
     next.run(req).await
 }
 
-/// A reverse proxy in front of us is expected to be on the same host or in a
-/// private network. IPv4-mapped IPv6 peers are normalized first; IPv6 ULA
-/// (fc00::/7) and link-local are treated as untrusted.
+/// A reverse proxy in front of us normally runs on the same host (loopback).
+/// Trusting all of RFC1918 by default lets any client on a private/VPC network
+/// connect directly and spoof `X-Real-IP` to bypass login throttling and forge
+/// audit IPs. Trust loopback by default; additional proxy addresses can be
+/// listed explicitly via `RUSTDESK_TRUSTED_PROXIES` (comma-separated IPs).
 fn is_trusted_proxy(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+    let normalized = match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.is_loopback() || v4.is_private(),
-            None => v6.is_loopback(),
+            Some(v4) => IpAddr::V4(v4),
+            None => return v6.is_loopback(),
         },
+        IpAddr::V4(_) => ip,
+    };
+    if normalized.is_loopback() {
+        return true;
     }
+    let extra = std::env::var("RUSTDESK_TRUSTED_PROXIES").unwrap_or_default();
+    extra
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|s| s.parse::<IpAddr>().map(|p| p == normalized).unwrap_or(false))
 }
 
 #[derive(Clone)]
@@ -273,6 +320,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/favicon.ico", get(web::favicon))
         .fallback(any(api_not_found))
         .layer(Extension(state))
+        // Reject oversized request bodies before any extractor buffers them.
+        .layer(axum::middleware::from_fn(limit_body_size))
         .layer(axum::middleware::from_fn(sanitize_forwarded_ip));
     // CORS is applied only when a whitelist is configured; same-origin usage
     // (console served by this server) needs no CORS headers at all.

@@ -118,7 +118,7 @@ pub async fn login_options(Extension(state): Extension<ApiState>) -> Result<Json
 }
 
 async fn access_response(state: &ApiState, user: &User) -> Result<Value, ApiError> {
-    let token = issue_token(&state.jwt_secret, user.id, &user.name, TokenKind::Access, 30 * 24 * 3600)?;
+    let token = issue_token(&state.jwt_secret, user.id, &user.name, TokenKind::Access, 30 * 24 * 3600, user.token_version)?;
     Ok(json!({ "type": "access_token", "access_token": token, "user": user.payload() }))
 }
 
@@ -254,6 +254,12 @@ pub async fn login(
         let user = find_user(&state.pool, claims.sub)
             .await?
             .ok_or_else(|| ApiError::unauthorized("Invalid verification session"))?;
+        // A password reset/change must invalidate an in-flight TFA session too,
+        // otherwise the old TFA token + TOTP could mint a fresh long-lived
+        // access token after the password was reset.
+        if (claims.iat as i64) < user.token_valid_after || claims.tv < user.token_version {
+            return Err(ApiError::unauthorized("Invalid verification session"));
+        }
         if !user.active() {
             return Err(ApiError::forbidden("User is disabled"));
         }
@@ -310,7 +316,7 @@ pub async fn login(
     }
     state.login_fails.lock().await.remove(&key);
     if user.totp_enabled != 0 && user.totp_secret.is_some() {
-        let secret = issue_token(&state.jwt_secret, user.id, &user.name, TokenKind::Tfa, 300)?;
+        let secret = issue_token(&state.jwt_secret, user.id, &user.name, TokenKind::Tfa, 300, user.token_version)?;
         return Ok(Json(json!({
             "type": "email_check",
             "tfa_type": "tfa_check",
@@ -1231,6 +1237,12 @@ pub async fn audit_upload(
     if !AUDIT_TYPES.contains(&typ.as_str()) {
         return Err(ApiError::bad_request("Invalid audit type"));
     }
+    // Reject on the raw body size BEFORE parsing/serializing: this endpoint is
+    // unauthenticated, so a large valid JSON body must not be materialized
+    // into a Value tree or re-serialized before the cap is enforced.
+    if body.len() > AUDIT_MAX_JSON {
+        return Err(ApiError::bad_request("Audit payload is too large"));
+    }
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let nonce = data_str(&v, "nonce").chars().take(128).collect::<String>();
     if !nonce.is_empty() {
@@ -1302,6 +1314,12 @@ pub async fn audit_guid_query(
     Ok(Json(Value::Null))
 }
 
+// Serializes the check-then-append in record_upload so concurrent parts cannot
+// each pass the size check against the same stale metadata and together exceed
+// the per-recording cap.
+static RECORD_APPEND_LOCK: once_cell::sync::Lazy<hbb_common::tokio::sync::Mutex<()>> =
+    once_cell::sync::Lazy::new(|| hbb_common::tokio::sync::Mutex::new(()));
+
 // ---------- session recordings ----------
 
 pub async fn record_upload(
@@ -1331,20 +1349,23 @@ pub async fn record_upload(
             // Bound the total file size: the endpoint is unauthenticated, so
             // cap a single recording instead of allowing unbounded appends.
             // Configurable for deployments with long recording sessions.
-            let max_size = std::env::var("RUSTDESK_RECORD_MAX_SIZE_MB")
+            let max_mb = std::env::var("RUSTDESK_RECORD_MAX_SIZE_MB")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .filter(|v| *v > 0)
                 .unwrap_or(512)
-                * 1024 * 1024;
-            if let Ok(meta) = std::fs::metadata(&path) {
-                if meta.len().saturating_add(body.len() as u64) > max_size {
-                    return Err(ApiError::bad_request("Recording is too large"));
-                }
-            }
+                .min(1_000_000);
+            let max_size = max_mb.saturating_mul(1024 * 1024);
+            // Check against the opened handle's metadata under a lock so the
+            // size check and append are atomic with respect to other parts.
+            let _guard = RECORD_APPEND_LOCK.lock().await;
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)
                 .map_err(|e| ApiError::internal(format!("record file: {e}")))?;
+            let current = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if current.saturating_add(body.len() as u64) > max_size {
+                return Err(ApiError::bad_request("Recording is too large"));
+            }
             f.write_all(&body).map_err(|e| ApiError::internal(format!("record write: {e}")))?;
         }
         "remove" => {

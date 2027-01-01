@@ -96,7 +96,10 @@ async fn login_throttled(state: &ApiState, key: &str) -> Result<(), ApiError> {
 async fn record_login_failure(state: &ApiState, key: &str) {
     let mut fails = state.login_fails.lock().await;
     let now = std::time::Instant::now();
-    fails.retain(|_, (_, started)| now.duration_since(*started) < std::time::Duration::from_secs(300));
+    // Shared login_fails map with the client endpoints (600s window); never
+    // evict entries younger than 600s or admin failures would prematurely clear
+    // a client's throttling record.
+    fails.retain(|_, (_, started)| now.duration_since(*started) < std::time::Duration::from_secs(600));
     let entry = fails.entry(key.to_owned()).or_insert((0, now));
     if now.duration_since(entry.1) >= std::time::Duration::from_secs(60) {
         *entry = (0, now);
@@ -148,7 +151,7 @@ pub async fn login(
         }
     }
     state.login_fails.lock().await.remove(&key);
-    let token = auth::issue_token(&state.jwt_secret, user.id, &user.name, TokenKind::Access, 7 * 86400)?;
+    let token = auth::issue_token(&state.jwt_secret, user.id, &user.name, TokenKind::Access, 7 * 86400, user.token_version)?;
     Ok(Json(json!({
         "access_token": token,
         "token": token,
@@ -183,9 +186,10 @@ pub async fn change_own_password(
         return Err(ApiError::unauthorized("Current password is incorrect"));
     }
     let hash = auth::hash_password(new).await?;
-    // Invalidate tokens issued before this change.
+    // Invalidate tokens issued before this change, including any minted in the
+    // same second: the monotonic version bumps atomically in the same statement.
     sqlx::query(
-        "UPDATE users SET password_hash = ?, token_valid_after = ?, updated_at = ? WHERE id = ?",
+        "UPDATE users SET password_hash = ?, token_valid_after = ?, token_version = token_version + 1, updated_at = ? WHERE id = ?",
     )
     .bind(hash)
     .bind(now())
@@ -551,7 +555,7 @@ pub async fn update_user(
         Some(pw) => auth::hash_password(pw).await?,
         None => user.password_hash.clone(),
     };
-    sqlx::query("UPDATE users SET display_name = ?, email = ?, note = ?, avatar = ?, is_admin = ?, status = ?, password_hash = ?, token_valid_after = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET display_name = ?, email = ?, note = ?, avatar = ?, is_admin = ?, status = ?, password_hash = ?, token_valid_after = ?, token_version = token_version + ?, updated_at = ? WHERE id = ?")
         .bind(&display_name)
         .bind(&email)
         .bind(&note)
@@ -560,6 +564,7 @@ pub async fn update_user(
         .bind(status)
         .bind(&password_hash)
         .bind(if password_changed { now() } else { user.token_valid_after })
+        .bind(if password_changed { 1 } else { 0 })
         .bind(now())
         .bind(id)
         .execute(&state.pool)
@@ -614,9 +619,10 @@ pub async fn reset_password(
     let _ = user;
     let v: Value = parse_body(&body)?;
     let hash = auth::hash_password(jstr(&v, "password")).await?;
-    // Invalidate tokens issued before this change.
+    // Invalidate tokens issued before this change, including any minted in the
+    // same second: the monotonic version bumps atomically in the same statement.
     sqlx::query(
-        "UPDATE users SET password_hash = ?, token_valid_after = ?, updated_at = ? WHERE id = ?",
+        "UPDATE users SET password_hash = ?, token_valid_after = ?, token_version = token_version + 1, updated_at = ? WHERE id = ?",
     )
     .bind(hash)
     .bind(now())

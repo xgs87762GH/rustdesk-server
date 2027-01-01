@@ -27,10 +27,15 @@ pub struct User {
     pub totp_enabled: i64,
     pub oidc_subject: Option<String>,
     pub ldap_dn: Option<String>,
-    // Tokens issued (iat) before this timestamp are rejected; set on password
-    // change/reset to invalidate previously issued tokens.
+    // Tokens issued (iat) before this timestamp are rejected; kept for
+    // backwards compatibility with databases/tokens issued by earlier builds.
     #[sqlx(default)]
     pub token_valid_after: i64,
+    // Monotonic per-user counter embedded in new tokens (Claims.tv). A password
+    // change increments it atomically so every previously issued token —
+    // including one minted in the same second as the change — is revoked.
+    #[sqlx(default)]
+    pub token_version: i64,
 }
 
 impl User {
@@ -75,6 +80,10 @@ pub struct Claims {
     pub exp: usize,
     pub iat: usize,
     pub jti: String,
+    // Older tokens omit this field and decode as version 0; their validity is
+    // still governed by token_valid_after until they are replaced at next login.
+    #[serde(default)]
+    pub tv: i64,
 }
 
 pub enum TokenKind {
@@ -94,7 +103,11 @@ impl TokenKind {
 fn validate() -> Validation {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.validate_exp = true;
-    validation.leeway = 30;
+    // No clock-skew leeway: tokens are minted by this server's own clock, so
+    // expiration, revocation storage and cleanup all share one exact boundary.
+    // A positive leeway would otherwise accept tokens past exp after their
+    // revocation rows had already been purged.
+    validation.leeway = 0;
     validation
 }
 
@@ -104,6 +117,7 @@ pub fn issue_token(
     name: &str,
     kind: TokenKind,
     ttl_secs: i64,
+    token_version: i64,
 ) -> Result<String, ApiError> {
     let now = Utc::now().timestamp();
     let claims = Claims {
@@ -113,6 +127,7 @@ pub fn issue_token(
         iat: now as usize,
         exp: (now + ttl_secs) as usize,
         jti: uuid::Uuid::new_v4().to_string(),
+        tv: token_version,
     };
     encode(
         &Header::new(Algorithm::HS256),
@@ -182,6 +197,13 @@ pub async fn authed_user(
         return Err(ApiError::forbidden("User is disabled"));
     }
     if (claims.iat as i64) < user.token_valid_after {
+        return Err(ApiError::unauthorized("Token has been revoked"));
+    }
+    // Monotonic token version revokes all earlier tokens atomically, closing
+    // the same-second password-change race of second-granularity timestamps.
+    // Tokens from older builds decode tv=0 and remain governed by
+    // token_valid_after until the user's version is bumped on a password change.
+    if claims.tv < user.token_version {
         return Err(ApiError::unauthorized("Token has been revoked"));
     }
     Ok(user)

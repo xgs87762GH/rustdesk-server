@@ -1752,6 +1752,7 @@ dependencies = [
  "headers",
  "hmac",
  "http 0.2.7",
+ "http-body 0.4.4",
  "ipnetwork",
  "jsonwebtoken",
  "lazy_static",

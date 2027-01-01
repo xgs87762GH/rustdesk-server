@@ -557,7 +557,7 @@ async fn callback_inner(state: &ApiState, q: CallbackQuery) -> Result<(), String
     .await?;
     let payload = user.payload();
     let body = if user.totp_enabled != 0 {
-        let secret = issue_token(&state.jwt_secret, user.id, &user.name, TokenKind::Tfa, 300)
+        let secret = issue_token(&state.jwt_secret, user.id, &user.name, TokenKind::Tfa, 300, user.token_version)
             .map_err(|e| e.message)?;
         json!({
             "access_token": "",
@@ -567,7 +567,7 @@ async fn callback_inner(state: &ApiState, q: CallbackQuery) -> Result<(), String
             "user": payload,
         })
     } else {
-        let access = issue_token(&state.jwt_secret, user.id, &user.name, TokenKind::Access, 30 * 24 * 3600)
+        let access = issue_token(&state.jwt_secret, user.id, &user.name, TokenKind::Access, 30 * 24 * 3600, user.token_version)
             .map_err(|e| e.message)?;
         json!({
             "access_token": access,

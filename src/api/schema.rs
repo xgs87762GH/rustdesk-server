@@ -5,7 +5,7 @@ use std::{str::FromStr, sync::Arc, time::Duration};
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '', modified_at INTEGER NOT NULL DEFAULT 0)",
-    "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', avatar TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL DEFAULT '', verifier TEXT NOT NULL DEFAULT '', status INTEGER NOT NULL DEFAULT 1, is_admin INTEGER NOT NULL DEFAULT 0, totp_secret TEXT, totp_pending TEXT, totp_enabled INTEGER NOT NULL DEFAULT 0, oidc_subject TEXT, ldap_dn TEXT, token_valid_after INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', avatar TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL DEFAULT '', verifier TEXT NOT NULL DEFAULT '', status INTEGER NOT NULL DEFAULT 1, is_admin INTEGER NOT NULL DEFAULT 0, totp_secret TEXT, totp_pending TEXT, totp_enabled INTEGER NOT NULL DEFAULT 0, oidc_subject TEXT, ldap_dn TEXT, token_valid_after INTEGER NOT NULL DEFAULT 0, token_version INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oidc ON users(oidc_subject) WHERE oidc_subject IS NOT NULL",
     "CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS group_members (group_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (group_id, user_id))",
@@ -55,6 +55,7 @@ pub async fn init_db(path: &str) -> Result<(SqlitePool, DbInit), String> {
         "ALTER TABLE oidc_states ADD COLUMN nonce TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE oidc_states ADD COLUMN code_verifier TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE users ADD COLUMN token_valid_after INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0",
     ] {
         if let Err(err) = sqlx::query(sql).execute(&pool).await {
             let msg = err.to_string();
