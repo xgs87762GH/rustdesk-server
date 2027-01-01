@@ -31,7 +31,12 @@ whoami = "1.2"
 base64 = "0.13"
 axum = { version = "0.5", features = ["headers"] }
 http-body = "0.4"
-sqlx = { version = "0.6", features = [ "runtime-tokio-rustls", "sqlite", "chrono", "json" ] }
+# Disable default features and omit `macros`: the codebase uses only runtime
+# sqlx::query() functions and hand-written FromRow impls, never the compile-time
+# query!() macros. Keeping `macros` off removes the ~6 MB sqlx-macros proc-macro
+# DLL entirely, which fails to load on Windows GitHub-hosted runners with
+# "LoadLibraryExW failed ... os error 1114 (retried 5 times)".
+sqlx = { version = "0.6", default-features = false, features = [ "runtime-tokio-rustls", "sqlite", "chrono", "json" ] }
 deadpool = "0.8"
 async-trait = "0.1"
 async-speed-limit = { git = "https://github.com/open-trade/async-speed-limit" }

@@ -35,7 +35,25 @@ pub struct Database {
     pool: Pool,
 }
 
-#[derive(Default, sqlx::FromRow)]
+/// Implement `sqlx::FromRow` by reading each column by its field name.
+/// Equivalent to `#[derive(sqlx::FromRow)]` without pulling in the
+/// `sqlx-macros` proc-macro (whose DLL fails to load on Windows CI with
+/// "LoadLibraryExW failed ... os error 1114").
+macro_rules! impl_from_row {
+    ($ty:ty { $($field:ident),+ $(,)? }) => {
+        impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for $ty {
+            fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+                use sqlx::Row as _;
+                Ok(Self {
+                    $($field: row.try_get(stringify!($field))?,)+
+                })
+            }
+        }
+    };
+}
+pub(crate) use impl_from_row;
+
+#[derive(Default)]
 pub struct Peer {
     pub guid: Vec<u8>,
     pub id: String,
@@ -45,6 +63,10 @@ pub struct Peer {
     pub info: String,
     pub status: Option<i64>,
 }
+
+impl_from_row!(Peer {
+    guid, id, uuid, pk, user, info, status,
+});
 
 impl Database {
     pub async fn new(url: &str) -> ResultType<Database> {

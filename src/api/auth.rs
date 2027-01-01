@@ -10,7 +10,7 @@ use sqlx::SqlitePool;
 
 type HmacSha1 = Hmac<Sha1>;
 
-#[derive(Clone, Debug, sqlx::FromRow)]
+#[derive(Clone, Debug)]
 pub struct User {
     pub id: i64,
     pub name: String,
@@ -29,13 +29,39 @@ pub struct User {
     pub ldap_dn: Option<String>,
     // Tokens issued (iat) before this timestamp are rejected; kept for
     // backwards compatibility with databases/tokens issued by earlier builds.
-    #[sqlx(default)]
     pub token_valid_after: i64,
     // Monotonic per-user counter embedded in new tokens (Claims.tv). A password
     // change increments it atomically so every previously issued token —
     // including one minted in the same second as the change — is revoked.
-    #[sqlx(default)]
     pub token_version: i64,
+}
+
+// Hand-written FromRow avoids the `sqlx-macros` proc-macro (its DLL fails to
+// load on Windows CI with "LoadLibraryExW failed ... os error 1114"). The two
+// revocation columns default to 0 for rows written before those migrations.
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for User {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        use sqlx::Row as _;
+        Ok(User {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            display_name: row.try_get("display_name")?,
+            email: row.try_get("email")?,
+            note: row.try_get("note")?,
+            avatar: row.try_get("avatar")?,
+            password_hash: row.try_get("password_hash")?,
+            verifier: row.try_get("verifier")?,
+            status: row.try_get("status")?,
+            is_admin: row.try_get("is_admin")?,
+            totp_secret: row.try_get("totp_secret")?,
+            totp_pending: row.try_get("totp_pending")?,
+            totp_enabled: row.try_get("totp_enabled")?,
+            oidc_subject: row.try_get("oidc_subject")?,
+            ldap_dn: row.try_get("ldap_dn")?,
+            token_valid_after: row.try_get("token_valid_after").unwrap_or(0),
+            token_version: row.try_get("token_version").unwrap_or(0),
+        })
+    }
 }
 
 impl User {
