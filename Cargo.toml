@@ -57,7 +57,11 @@ hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
 url = "2"
-ldap3 = "0.11"
+# ldap3's default `tls` feature pulls in native-tls, which on Linux requires
+# OpenSSL headers/libs that the cross musl image does not provide (the CI
+# `cross` build fails with exit code 101). Select the pure-Rust rustls
+# backend instead, matching reqwest's rustls choice on non-Windows targets.
+ldap3 = { version = "0.11", default-features = false, features = ["sync", "tls-rustls"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 # https://github.com/rustdesk/rustdesk-server-pro/issues/189, using native-tls for better tls support
@@ -72,6 +76,17 @@ hbb_common = { path = "libs/hbb_common" }
 # feature, which does not enable syn's parser. Enable the syn 1 parser features
 # explicitly so feature unification covers the proc-macro build.
 syn = { version = "1.0", default-features = false, features = ["derive", "parsing", "printing", "clone-impls", "proc-macro", "full"] }
+
+# hbb_common pulls in tokio-native-tls -> native-tls -> openssl-sys on Linux,
+# and the cross musl images ship no OpenSSL for the target, so the CI cross
+# build fails with exit code 101. Build OpenSSL from source instead.
+[target.'cfg(target_os = "linux")'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
+# hbb_common is also a build-dependency of hbbs (build.rs), so the host side of
+# the build needs the same vendored OpenSSL.
+[target.'cfg(target_os = "linux")'.build-dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
 
 [workspace]
 members = ["libs/hbb_common"]

@@ -1,0 +1,8 @@
+# Cargo.toml turns on openssl-sys' `vendored` feature, so OpenSSL is built from
+# source inside the cross container: the images ship no OpenSSL for the target.
+# That build runs OpenSSL's perl Configure and make, and the cross images purge
+# the build tools they used for their own toolchain, so install them back.
+[build]
+pre-build = [
+    "apt-get update && apt-get install --assume-yes --no-install-recommends perl make",
+]
