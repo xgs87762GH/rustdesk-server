@@ -51,21 +51,22 @@ jobs:
           submodules: recursive
 
       - name: Install toolchain
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "stable"
-          override: true
-          default: true
           components: rustfmt
-          profile: minimal
-          target: ${{ matrix.job.target }}
+          targets: ${{ matrix.job.target }}
+
+      # cross runs the build inside a container image that already ships the
+      # musl toolchain for every target, which the bare GitHub runner image
+      # does not. Use the maintained install-action to fetch a current cross
+      # where the archived actions-rs/cargo integration broke.
+      - name: Install cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
 
       - name: Build
-        uses: actions-rs/cargo@v1
-        with:
-          command: build
-          args: --release --all-features --target=${{ matrix.job.target }}
-          use-cross: true  
+        run: cross build --release --all-features --target=${{ matrix.job.target }}
 
       - name: Exec chmod
         run: chmod -v a+x target/${{ matrix.job.target }}/release/*
@@ -92,29 +93,45 @@ jobs:
           submodules: recursive
 
       - name: Install toolchain
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "stable"
-          override: true
-          default: true
           components: rustfmt
-          profile: minimal
-          target: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc
+
+      # rustc loads freshly-built proc-macro DLLs while compiling the crates
+      # that use them. On the hosted runner Defender's real-time scan made that
+      # load fail with "LoadLibraryExW failed ... os error 1114 ... (retried 5
+      # times)". Add-MpPreference alone was silently ignored ( continue-on-error
+      # ), so disable real-time monitoring outright and add exclusions as well.
+      - name: Harden Windows Defender for cargo build
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true
+          Add-MpPreference -ExclusionPath '${{ github.workspace }}'
+          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo"
+          Add-MpPreference -ExclusionPath 'C:\hostedtoolcache'
+          Get-MpPreference | Select-Object DisableRealtimeMonitoring, ExclusionPath | Format-List
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        uses: actions-rs/cargo@v1
-        with:
-          command: build
-          args: --release --all-features --target=x86_64-pc-windows-msvc
-          use-cross: true
+        env:
+          CARGO_BUILD_JOBS: '2'
+        run: cargo build --release --all-features --target=x86_64-pc-windows-msvc
 
+      # NSIS 3.09 portable zip is vendored in ui/installer/nsis-3.09.zip so the
+      # Windows build has no dependency on external download hosts (scoop /
+      # sourceforge), which intermittently failed on hosted runners.
       - name: Install NSIS
+        shell: pwsh
         run: |
-          iwr -useb get.scoop.sh -outfile 'install.ps1'
-          .\install.ps1 -RunAsAdmin
-          scoop update
-          scoop bucket add extras
-          scoop install nsis
+          $nsisDir = "$env:RUNNER_TEMP\nsis"
+          Expand-Archive -Path 'installer\nsis-3.09.zip' -DestinationPath $nsisDir -Force
+          $makensis = Join-Path $nsisDir 'nsis-3.09\makensis.exe'
+          if (-not (Test-Path $makensis)) { throw "makensis.exe not found at $makensis" }
+          Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $makensis -Parent)
+        working-directory: ./ui
 
       - name: Install Node.js
         uses: actions/setup-node@v3
@@ -137,17 +154,44 @@ jobs:
           npm run build
         working-directory: ./ui/html
 
+      # Build the Tauri UI with stable (Install toolchain already set it as
+      # default). Do NOT `rustup default nightly`: rolling nightly repeatedly
+      # breaks tauri 1.2's old deps (proc_macro_span_shrink, value-bag TypeId
+      # const-pattern errors). Windows runners default to pwsh, so use PowerShell
+      # error handling with $ErrorActionPreference='Stop' and abort on any failed
+      # native command via $LASTEXITCODE (cmd's `if errorlevel 1` is a syntax
+      # error under pwsh and would fail the step outright).
       - name: Build UI setup file
+        shell: pwsh
         run: |
-          rustup default nightly
+          $ErrorActionPreference = 'Stop'
           cargo build --release
-          xcopy /y ..\target\x86_64-pc-windows-msvc\release\*.exe setup\bin\
-          xcopy /y target\release\*.exe setup\
-          mkdir setup\logs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path 'setup\bin', 'setup\logs', 'SignOutput' | Out-Null
+          Copy-Item '..\target\x86_64-pc-windows-msvc\release\*.exe' 'setup\bin\' -Force
+          Copy-Item 'target\release\*.exe' 'setup\' -Force
           makensis /V1 setup.nsi
-          mkdir SignOutput
-          mv RustDeskServer.Setup.exe SignOutput\
-          mv ..\target\x86_64-pc-windows-msvc\release\*.exe SignOutput\
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item 'RustDeskServer.Setup.exe' 'SignOutput\' -Force
+          Move-Item '..\target\x86_64-pc-windows-msvc\release\*.exe' 'SignOutput\' -Force
+        working-directory: ./ui
+
+      # Build an MSI installer alongside the NSIS .exe using the portable WiX
+      # 3.11.2 binaries (no admin install / registry needed). Layout, shortcuts
+      # and firewall exceptions mirror ui/setup.nsi; see ui/installer/*.wxs.
+      - name: Build MSI installer
+        shell: pwsh
+        run: |
+          $wixZip = "$env:RUNNER_TEMP\wix311-binaries.zip"
+          $wixDir = "$env:RUNNER_TEMP\wix311"
+          Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3112rtm/wix311-binaries.zip" -OutFile $wixZip
+          Expand-Archive -Path $wixZip -DestinationPath $wixDir -Force
+          New-Item -ItemType Directory -Force -Path installer\obj, installer\out | Out-Null
+          & "$wixDir\candle.exe" -arch x64 -ext WixFirewallExtension -out installer\obj\ installer\RustDeskServer.wxs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$wixDir\light.exe" -ext WixUIExtension -ext WixFirewallExtension -out installer\out\RustDeskServer.Setup.msi installer\obj\RustDeskServer.wixobj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item installer\out\RustDeskServer.Setup.msi SignOutput\RustDeskServer.Setup.msi -Force
         working-directory: ./ui
 
       - name: Sign UI setup file 
@@ -169,6 +213,7 @@ jobs:
             ui\SignOutput\hbbs.exe
             ui\SignOutput\rustdesk-utils.exe
             ui\SignOutput\RustDeskServer.Setup.exe
+            ui\SignOutput\RustDeskServer.Setup.msi
           if-no-files-found: error
 
   # github (draft) release with all binaries
@@ -205,6 +250,13 @@ jobs:
         run: |
           sudo apt update
           DEBIAN_FRONTEND=noninteractive sudo apt install -y zip
+          # Publish the Windows installers as standalone Release assets instead
+          # of burying them inside the zip.
+          if [ "${{ matrix.job.os }}" = "windows" ]; then
+            mkdir -p installers
+            mv ${{ matrix.job.name }}/RustDeskServer.Setup.exe installers/
+            mv ${{ matrix.job.name }}/RustDeskServer.Setup.msi installers/
+          fi
           zip ${{ matrix.job.name }}/rustdesk-server-${{ matrix.job.os }}-${{ matrix.job.name }}${{ matrix.job.suffix }}.zip ${{ matrix.job.name }}/*
 
       - name: Create Release (${{ matrix.job.os }} - (${{ matrix.job.name }})
@@ -212,6 +264,15 @@ jobs:
         with:
           draft: false
           files: ${{ matrix.job.name }}/rustdesk-server-${{ matrix.job.os }}-${{ matrix.job.name }}${{ matrix.job.suffix }}.zip
+
+      - name: Create Release (Windows installers)
+        if: matrix.job.os == 'windows'
+        uses: softprops/action-gh-release@v1
+        with:
+          draft: false
+          files: |
+            installers/RustDeskServer.Setup.exe
+            installers/RustDeskServer.Setup.msi
             
   # docker build and push of single-arch images
   docker:

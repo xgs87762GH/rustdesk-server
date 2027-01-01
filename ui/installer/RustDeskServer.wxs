@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  WiX v3 installer for RustDesk Server, mirroring ui/setup.nsi (NSIS):
+  installs the Tauri UI plus the hbbs/hbbr/rustdesk-utils binaries and the
+  nssm service helper to $PROGRAMFILES64\RustDeskServer, adds Start Menu and
+  Desktop shortcuts, and opens the Windows Firewall for hbbs/hbbr.
+
+  Built in CI by candle.exe + light.exe (WiX 3.11.2 portable binaries) into
+  RustDeskServer.Setup.msi, then published as a standalone GitHub Release asset.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:firewall="http://schemas.microsoft.com/wix/FirewallExtension">
+  <Product Id="*"
+           Name="RustDesk Server"
+           Language="1033"
+           Version="1.1.17.0"
+           Manufacturer="RustDesk"
+           UpgradeCode="8F3C1A2E-5B7D-4E9A-B6C1-2D4F7A9E0C33">
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine" Platform="x64"
+             Description="Installer for RustDesk Server" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of RustDesk Server is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon" SourceFile="icons\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="RustDeskServer">
+          <Directory Id="BinFolder" Name="bin" />
+          <Directory Id="ServiceFolder" Name="service" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="RustDeskServer" />
+      </Directory>
+      <Directory Id="DesktopFolder" Name="Desktop" />
+    </Directory>
+
+    <Feature Id="Complete" Title="RustDesk Server" Level="1" ConfigurableDirectory="INSTALLFOLDER">
+      <ComponentGroupRef Id="MainFiles" />
+      <ComponentGroupRef Id="BinFiles" />
+      <ComponentGroupRef Id="ServiceFiles" />
+      <ComponentRef Id="ApplicationShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+      <ComponentRef Id="FirewallRules" />
+    </Feature>
+
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <UIRef Id="WixUI_InstallDir" />
+  </Product>
+
+  <Fragment>
+    <!-- Main UI executable (from ui/target/release/rustdesk_server.exe) -->
+    <ComponentGroup Id="MainFiles" Directory="INSTALLFOLDER">
+      <Component Id="CmpMainExe" Guid="*">
+        <File Id="FilMainExe" Source="setup\rustdesk_server.exe" KeyPath="yes" Checksum="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <!-- Server binaries (from ..\target\x86_64-pc-windows-msvc\release\*.exe) -->
+    <ComponentGroup Id="BinFiles" Directory="BinFolder">
+      <Component Id="CmpHbbs" Guid="*">
+        <File Id="FilHbbs" Source="setup\bin\hbbs.exe" KeyPath="yes" Checksum="yes" />
+      </Component>
+      <Component Id="CmpHbbr" Guid="*">
+        <File Id="FilHbbr" Source="setup\bin\hbbr.exe" KeyPath="yes" Checksum="yes" />
+      </Component>
+      <Component Id="CmpUtils" Guid="*">
+        <File Id="FilUtils" Source="setup\bin\rustdesk-utils.exe" KeyPath="yes" Checksum="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <!-- nssm + service run script -->
+    <ComponentGroup Id="ServiceFiles" Directory="ServiceFolder">
+      <Component Id="CmpNssm" Guid="*">
+        <File Id="FilNssm" Source="setup\service\nssm.exe" KeyPath="yes" Checksum="yes" />
+      </Component>
+      <Component Id="CmpRunCmd" Guid="*">
+        <File Id="FilRunCmd" Source="setup\service\run.cmd" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <!-- Start Menu shortcut + uninstall entry -->
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="ApplicationShortcut" Guid="*">
+        <Shortcut Id="StartMenuShortcut"
+                  Name="RustDeskServer"
+                  Description="RustDesk Server"
+                  Target="[INSTALLFOLDER]rustdesk_server.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AppIcon" />
+        <Shortcut Id="UninstallShortcut"
+                  Name="Uninstall RustDeskServer"
+                  Description="Uninstall RustDesk Server"
+                  Target="[System64Folder]msiexec.exe"
+                  Arguments="/x [ProductCode]" />
+        <RemoveFolder Id="CleanUpProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\RustDesk\RustDeskServer"
+                       Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <!-- Desktop shortcut -->
+    <DirectoryRef Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="*">
+        <Shortcut Id="DesktopShortcutFile"
+                  Name="RustDeskServer"
+                  Description="RustDesk Server"
+                  Target="[INSTALLFOLDER]rustdesk_server.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AppIcon" />
+        <RegistryValue Root="HKCU" Key="Software\RustDesk\RustDeskServer"
+                       Name="desktop_shortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <!-- Windows Firewall exceptions for hbbs/hbbr (mirrors setup.nsi) -->
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="FirewallRules" Guid="*">
+        <firewall:FirewallException Id="FwHbbs" Name="RustDeskServer-hbbs"
+                                    Program="[BinFolder]hbbs.exe" Scope="any" Profile="all"
+                                    Description="RustDesk Server hbbs" />
+        <firewall:FirewallException Id="FwHbbr" Name="RustDeskServer-hbbr"
+                                    Program="[BinFolder]hbbr.exe" Scope="any" Profile="all"
+                                    Description="RustDesk Server hbbr" />
+        <RegistryValue Root="HKCU" Key="Software\RustDesk\RustDeskServer"
+                       Name="firewall" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>
