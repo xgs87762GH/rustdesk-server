@@ -27,6 +27,10 @@ pub struct User {
     pub totp_enabled: i64,
     pub oidc_subject: Option<String>,
     pub ldap_dn: Option<String>,
+    // Tokens issued (iat) before this timestamp are rejected; set on password
+    // change/reset to invalidate previously issued tokens.
+    #[sqlx(default)]
+    pub token_valid_after: i64,
 }
 
 impl User {
@@ -162,13 +166,55 @@ pub async fn authed_user(
     if claims.kind != TokenKind::Access.as_str() {
         return Err(ApiError::unauthorized("Invalid token kind"));
     }
+    // Single-use revocation (logout) and per-user invalidation (password
+    // change) for previously issued tokens.
+    let revoked: Option<i64> = sqlx::query_scalar("SELECT 1 FROM revoked_tokens WHERE jti = ?")
+        .bind(&claims.jti)
+        .fetch_optional(pool)
+        .await?;
+    if revoked.is_some() {
+        return Err(ApiError::unauthorized("Token has been revoked"));
+    }
     let user = find_user(pool, claims.sub)
         .await?
         .ok_or_else(|| ApiError::unauthorized("User no longer exists"))?;
     if !user.active() {
         return Err(ApiError::forbidden("User is disabled"));
     }
+    if (claims.iat as i64) < user.token_valid_after {
+        return Err(ApiError::unauthorized("Token has been revoked"));
+    }
     Ok(user)
+}
+
+/// Marks the bearer token as unusable (logout). Tolerates invalid or missing
+/// tokens so logout always succeeds from the client's point of view.
+pub async fn revoke_current_token(pool: &SqlitePool, secret: &[u8], headers: &HeaderMap) {
+    let token = match bearer(headers) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let Ok(claims) = decode_token(secret, &token) else {
+        return;
+    };
+    if claims.kind != TokenKind::Access.as_str() {
+        return;
+    }
+    let now = Utc::now().timestamp();
+    let exp = claims.exp as i64;
+    if exp <= now {
+        return;
+    }
+    let _ = sqlx::query("INSERT OR IGNORE INTO revoked_tokens (jti, expires_at) VALUES (?, ?)")
+        .bind(&claims.jti)
+        .bind(exp)
+        .execute(pool)
+        .await;
+    // Opportunistic cleanup of already-expired revocations.
+    let _ = sqlx::query("DELETE FROM revoked_tokens WHERE expires_at < ?")
+        .bind(now)
+        .execute(pool)
+        .await;
 }
 
 pub async fn optional_user(

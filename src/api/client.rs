@@ -146,7 +146,9 @@ async fn record_login_failure(state: &ApiState, key: &str, ip: &str) {
 async fn check_login_throttle(state: &ApiState, key: &str) -> Result<(), ApiError> {
     let fails = state.login_fails.lock().await;
     if let Some((count, started)) = fails.get(key) {
-        if *count >= 5 && started.elapsed() < Duration::from_secs(60) {
+        // Must match the window in record_login_failure (600s): blocking only
+        // for the first 60s of the window would let unlimited attempts after.
+        if *count >= 5 && started.elapsed() < Duration::from_secs(600) {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many login attempts, please try again later",
@@ -321,7 +323,12 @@ pub async fn login(
     Ok(Json(value))
 }
 
-pub async fn logout() -> Json<Value> {
+pub async fn logout(
+    Extension(state): Extension<ApiState>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    // Revoke the presented access token for the rest of its lifetime.
+    super::auth::revoke_current_token(&state.pool, &state.jwt_secret, &headers).await;
     ok_json()
 }
 
@@ -345,9 +352,18 @@ async fn associate_device(
     match existing {
         Some(row) => {
             let existing_uuid: String = row.try_get("uuid")?;
-            if existing_uuid.is_empty() || uuid.is_empty() || existing_uuid == uuid {
-                sqlx::query("UPDATE devices SET user_id = ?, updated_at = ? WHERE id = ?")
+            // A device that already carries a uuid may only be reassigned by a
+            // request proving the same uuid; an empty uuid must not match.
+            let matches = if existing_uuid.is_empty() {
+                true
+            } else {
+                !uuid.is_empty() && existing_uuid == uuid
+            };
+            if matches {
+                sqlx::query("UPDATE devices SET user_id = ?, uuid = CASE WHEN uuid = '' AND ? != '' THEN ? ELSE uuid END, updated_at = ? WHERE id = ?")
                     .bind(user.id)
+                    .bind(&uuid)
+                    .bind(&uuid)
                     .bind(now)
                     .bind(&id)
                     .execute(&state.pool)
@@ -424,7 +440,9 @@ pub async fn heartbeat(
         .await?;
     if let Some(row) = &existing {
         let existing_uuid: String = row.try_get("uuid")?;
-        if !existing_uuid.is_empty() && !uuid.is_empty() && existing_uuid != uuid {
+        if !existing_uuid.is_empty() && existing_uuid != uuid {
+            // A bound device only accepts heartbeats carrying its uuid; an
+            // empty uuid must not pass (unauthenticated endpoint).
             return Err(ApiError::bad_request("ID already exists with a different UUID"));
         }
     }
@@ -448,11 +466,13 @@ pub async fn heartbeat(
     if let Some(row) = &existing {
         let existing_user: Option<i64> = row.try_get("user_id")?;
         let new_user = if existing_user.is_none() { auth_user.as_ref().map(|u| u.id) } else { existing_user };
-        sqlx::query("UPDATE devices SET online = 1, last_seen = ?, ip = ?, version = CASE WHEN ? != '' THEN ? ELSE version END, user_id = ?, updated_at = ? WHERE id = ?")
+        sqlx::query("UPDATE devices SET online = 1, last_seen = ?, ip = ?, version = CASE WHEN ? != '' THEN ? ELSE version END, uuid = CASE WHEN uuid = '' AND ? != '' THEN ? ELSE uuid END, user_id = ?, updated_at = ? WHERE id = ?")
             .bind(now)
             .bind(&ip)
             .bind(req.ver.clone().unwrap_or_default())
             .bind(req.ver.as_deref().unwrap_or(""))
+            .bind(&uuid)
+            .bind(&uuid)
             .bind(new_user)
             .bind(now)
             .bind(&id)
@@ -517,7 +537,9 @@ pub async fn sysinfo(
     let ip = client_ip(&headers);
     if let Some(row) = &existing {
         let existing_uuid: String = row.try_get("uuid")?;
-        if !existing_uuid.is_empty() && !uuid.is_empty() && existing_uuid != uuid {
+        if !existing_uuid.is_empty() && existing_uuid != uuid {
+            // A bound device only accepts sysinfo uploads carrying its uuid;
+            // an empty uuid must not pass (unauthenticated endpoint).
             return Ok("ID_NOT_FOUND".to_owned());
         }
     }
@@ -529,7 +551,7 @@ pub async fn sysinfo(
     let info_json = serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_owned());
     let sysinfo_ver = uuid::Uuid::new_v4().to_string();
     if existing.is_some() {
-        sqlx::query("UPDATE devices SET hostname = ?, username = ?, os = ?, platform = ?, version = ?, info_json = ?, sysinfo_ver = ?, ip = ?, last_seen = ?, online = 1, updated_at = ? WHERE id = ?")
+        sqlx::query("UPDATE devices SET hostname = ?, username = ?, os = ?, platform = ?, version = ?, info_json = ?, sysinfo_ver = ?, ip = ?, last_seen = ?, online = 1, uuid = CASE WHEN uuid = '' AND ? != '' THEN ? ELSE uuid END, updated_at = ? WHERE id = ?")
             .bind(&hostname)
             .bind(&username)
             .bind(&os)
@@ -539,6 +561,8 @@ pub async fn sysinfo(
             .bind(&sysinfo_ver)
             .bind(&ip)
             .bind(now)
+            .bind(&uuid)
+            .bind(&uuid)
             .bind(now)
             .bind(&id)
             .execute(&state.pool)
@@ -622,7 +646,7 @@ impl PageQuery {
     fn page(&self) -> (i64, i64, i64) {
         let current = self.current.unwrap_or(1).max(1);
         let size = self.page_size.unwrap_or(100).clamp(1, 500);
-        (current, size, (current - 1) * size)
+        (current, size, (current - 1).saturating_mul(size))
     }
 }
 
@@ -870,7 +894,7 @@ pub async fn ab_shared_profiles(
     Query(q): Query<PageQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let user = authed_user(&state.pool, &state.jwt_secret, &headers).await?;
-    let (current, size, _) = q.page();
+    let (_, size, offset) = q.page();
     let rows = sqlx::query("SELECT DISTINCT a.* FROM address_books a LEFT JOIN ab_shares s ON s.ab_guid = a.guid WHERE a.owner_user_id = ? OR (s.subject_type = 'user' AND s.subject_id = ?) OR (s.subject_type = 'group' AND s.subject_id IN (SELECT group_id FROM group_members WHERE user_id = ?)) ORDER BY a.name")
         .bind(user.id).bind(user.id).bind(user.id).fetch_all(&state.pool).await?;
     let mut all = Vec::new();
@@ -888,7 +912,7 @@ pub async fn ab_shared_profiles(
         }));
     }
     let total = all.len() as i64;
-    let start = ((current - 1) * size) as usize;
+    let start = offset.max(0) as usize;
     let data: Vec<Value> = all.into_iter().skip(start).take(size as usize).collect();
     Ok(Json(json!({ "total": total, "data": data })))
 }
@@ -901,11 +925,11 @@ pub async fn ab_peers(
     let user = authed_user(&state.pool, &state.jwt_secret, &headers).await?;
     let guid = q.ab.clone().unwrap_or_default();
     let rule = require_ab_read(&state.pool, user.id, &guid).await?;
-    let (current, size, _) = q.page();
+    let (_current, size, offset) = q.page();
     let total: i64 = sqlx::query("SELECT COUNT(*) AS c FROM peers WHERE ab_guid = ?")
         .bind(&guid).fetch_one(&state.pool).await?.try_get("c")?;
     let rows = sqlx::query("SELECT * FROM peers WHERE ab_guid = ? ORDER BY id LIMIT ? OFFSET ?")
-        .bind(&guid).bind(size).bind((current - 1) * size).fetch_all(&state.pool).await?;
+        .bind(&guid).bind(size).bind(offset).fetch_all(&state.pool).await?;
     let shared = rule < 3;
     let mut data = Vec::new();
     for row in &rows {
@@ -1198,6 +1222,15 @@ pub async fn audit_upload(
     Path(typ): Path<String>,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
+    // The audit endpoint is intentionally unauthenticated (device-side), so
+    // keep the write bounded: only known audit types and a capped payload.
+    // Types sent by the client: conn/file (sessions), alarm (whitelist
+    // violations, see post_alarm_audit), login/ab kept for compatibility.
+    const AUDIT_TYPES: [&str; 5] = ["conn", "file", "alarm", "login", "ab"];
+    const AUDIT_MAX_JSON: usize = 64 * 1024;
+    if !AUDIT_TYPES.contains(&typ.as_str()) {
+        return Err(ApiError::bad_request("Invalid audit type"));
+    }
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let nonce = data_str(&v, "nonce").chars().take(128).collect::<String>();
     if !nonce.is_empty() {
@@ -1225,6 +1258,9 @@ pub async fn audit_upload(
     let ip = client_ip(&headers);
     let guid = uuid::Uuid::new_v4().to_string();
     let data_json = serde_json::to_string(&v)?;
+    if data_json.len() > AUDIT_MAX_JSON {
+        return Err(ApiError::bad_request("Audit payload is too large"));
+    }
     let insert = sqlx::query("INSERT INTO audit_logs (guid, typ, action, user_id, device_id, peer_id, ip, data_json, note, nonce, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)")
         .bind(&guid).bind(typ.chars().take(32).collect::<String>()).bind(action)
         .bind(user_id).bind(db_device_id).bind(peer_id).bind(ip).bind(data_json).bind(&nonce).bind(now_ts())
@@ -1292,6 +1328,20 @@ pub async fn record_upload(
                 return Err(ApiError::bad_request("Record chunk is too large"));
             }
             std::fs::create_dir_all(&dir).map_err(|e| ApiError::internal(format!("record dir: {e}")))?;
+            // Bound the total file size: the endpoint is unauthenticated, so
+            // cap a single recording instead of allowing unbounded appends.
+            // Configurable for deployments with long recording sessions.
+            let max_size = std::env::var("RUSTDESK_RECORD_MAX_SIZE_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(512)
+                * 1024 * 1024;
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len().saturating_add(body.len() as u64) > max_size {
+                    return Err(ApiError::bad_request("Recording is too large"));
+                }
+            }
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)
                 .map_err(|e| ApiError::internal(format!("record file: {e}")))?;

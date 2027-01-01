@@ -1,9 +1,6 @@
-use super::{schema, ApiError, ApiState};
-use axum::extract::Extension;
-use axum::Json;
+use super::{schema, ApiError};
 use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
 use serde::Deserialize;
-use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 #[derive(Debug, Clone, Deserialize, Default)]

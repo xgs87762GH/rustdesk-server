@@ -46,7 +46,9 @@ API admin user created: admin / <password> (change this password after first log
 | --- | --- |
 | `RUSTDESK_ADMIN_PASSWORD` | 初始管理员密码；未设置时随机生成并打印到日志 |
 | `RUSTDESK_RECORD_DIR` | 客户端录屏/文件分片保存目录（默认 `records`） |
+| `RUSTDESK_RECORD_MAX_SIZE_MB` | 单个录像文件大小上限 MB（默认 `512`，防未认证端点刷盘；长录制部署可调大） |
 | `RUSTDESK_PUBLIC_KEY` / `RUSTDESK_KEY_FILE` | 自定义客户端生成器使用的服务器公钥；未设置时读取运行目录 `id_ed25519.pub` |
+| `RUSTDESK_API_CORS_ORIGINS` | 跨域部署时允许的浏览器来源白名单，逗号分隔且需带协议（如 `https://console.example.com,https://rd.example.com`）；未设置时 API 仅允许同源访问（控制台由本服务直接提供时无需设置），原生客户端不受影响 |
 
 ## 测试
 

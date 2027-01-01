@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -81,6 +81,8 @@ impl PageParams {
 async fn login_throttled(state: &ApiState, key: &str) -> Result<(), ApiError> {
     let fails = state.login_fails.lock().await;
     if let Some((count, started)) = fails.get(key) {
+        // Coherent with record_login_failure, which resets the counter every
+        // 60s: this is a 5-attempts-per-minute rate limit.
         if *count >= 5 && started.elapsed() < std::time::Duration::from_secs(60) {
             return Err(ApiError::new(
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -181,12 +183,16 @@ pub async fn change_own_password(
         return Err(ApiError::unauthorized("Current password is incorrect"));
     }
     let hash = auth::hash_password(new).await?;
-    sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
-        .bind(hash)
-        .bind(now())
-        .bind(user.id)
-        .execute(&state.pool)
-        .await?;
+    // Invalidate tokens issued before this change.
+    sqlx::query(
+        "UPDATE users SET password_hash = ?, token_valid_after = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(hash)
+    .bind(now())
+    .bind(now())
+    .bind(user.id)
+    .execute(&state.pool)
+    .await?;
     Ok(ok_json())
 }
 
@@ -390,23 +396,25 @@ async fn user_payload(pool: &SqlitePool, user: &User) -> Result<Value, ApiError>
 }
 
 async fn set_user_groups(pool: &SqlitePool, user_id: i64, ids: &[i64]) -> Result<(), ApiError> {
+    let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM group_members WHERE user_id = ?")
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut tx)
         .await?;
     for gid in ids {
         let exists = sqlx::query("SELECT 1 FROM groups WHERE id = ?")
             .bind(gid)
-            .fetch_optional(pool)
+            .fetch_optional(&mut tx)
             .await?;
         if exists.is_some() {
             sqlx::query("INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?, ?)")
                 .bind(gid)
                 .bind(user_id)
-                .execute(pool)
+                .execute(&mut tx)
                 .await?;
         }
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -535,11 +543,15 @@ pub async fn update_user(
             return Err(ApiError::bad_request("Cannot demote or disable the last active administrator"));
         }
     }
-    let password_hash = match opt_str(&v, "password").filter(|s| !s.is_empty()) {
+    let password_input = opt_str(&v, "password").filter(|s| !s.is_empty());
+    let password_changed = password_input.is_some();
+    let password_hash = match password_input {
+        // Password changes invalidate tokens issued before the change, in the
+        // same statement as the update itself.
         Some(pw) => auth::hash_password(pw).await?,
         None => user.password_hash.clone(),
     };
-    sqlx::query("UPDATE users SET display_name = ?, email = ?, note = ?, avatar = ?, is_admin = ?, status = ?, password_hash = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET display_name = ?, email = ?, note = ?, avatar = ?, is_admin = ?, status = ?, password_hash = ?, token_valid_after = ?, updated_at = ? WHERE id = ?")
         .bind(&display_name)
         .bind(&email)
         .bind(&note)
@@ -547,6 +559,7 @@ pub async fn update_user(
         .bind(is_admin)
         .bind(status)
         .bind(&password_hash)
+        .bind(if password_changed { now() } else { user.token_valid_after })
         .bind(now())
         .bind(id)
         .execute(&state.pool)
@@ -575,14 +588,16 @@ pub async fn delete_user(
     if user.is_admin() && user.active() && other_active_admins(&state.pool, id).await? == 0 {
         return Err(ApiError::bad_request("Cannot delete the last active administrator"));
     }
-    sqlx::query("DELETE FROM group_members WHERE user_id = ?").bind(id).execute(&state.pool).await?;
-    sqlx::query("DELETE FROM ab_shares WHERE subject_type = 'user' AND subject_id = ?").bind(id).execute(&state.pool).await?;
-    sqlx::query("DELETE FROM peers WHERE ab_guid IN (SELECT guid FROM address_books WHERE owner_user_id = ? AND personal = 1)").bind(id).execute(&state.pool).await?;
-    sqlx::query("DELETE FROM tags WHERE ab_guid IN (SELECT guid FROM address_books WHERE owner_user_id = ? AND personal = 1)").bind(id).execute(&state.pool).await?;
-    sqlx::query("DELETE FROM address_books WHERE owner_user_id = ? AND personal = 1").bind(id).execute(&state.pool).await?;
-    sqlx::query("UPDATE devices SET user_id = NULL WHERE user_id = ?").bind(id).execute(&state.pool).await?;
-    sqlx::query("DELETE FROM totp_recovery WHERE user_id = ?").bind(id).execute(&state.pool).await?;
-    sqlx::query("DELETE FROM users WHERE id = ?").bind(id).execute(&state.pool).await?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("DELETE FROM group_members WHERE user_id = ?").bind(id).execute(&mut tx).await?;
+    sqlx::query("DELETE FROM ab_shares WHERE subject_type = 'user' AND subject_id = ?").bind(id).execute(&mut tx).await?;
+    sqlx::query("DELETE FROM peers WHERE ab_guid IN (SELECT guid FROM address_books WHERE owner_user_id = ? AND personal = 1)").bind(id).execute(&mut tx).await?;
+    sqlx::query("DELETE FROM tags WHERE ab_guid IN (SELECT guid FROM address_books WHERE owner_user_id = ? AND personal = 1)").bind(id).execute(&mut tx).await?;
+    sqlx::query("DELETE FROM address_books WHERE owner_user_id = ? AND personal = 1").bind(id).execute(&mut tx).await?;
+    sqlx::query("UPDATE devices SET user_id = NULL WHERE user_id = ?").bind(id).execute(&mut tx).await?;
+    sqlx::query("DELETE FROM totp_recovery WHERE user_id = ?").bind(id).execute(&mut tx).await?;
+    sqlx::query("DELETE FROM users WHERE id = ?").bind(id).execute(&mut tx).await?;
+    tx.commit().await?;
     Ok(ok_json())
 }
 
@@ -599,12 +614,16 @@ pub async fn reset_password(
     let _ = user;
     let v: Value = parse_body(&body)?;
     let hash = auth::hash_password(jstr(&v, "password")).await?;
-    sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
-        .bind(hash)
-        .bind(now())
-        .bind(id)
-        .execute(&state.pool)
-        .await?;
+    // Invalidate tokens issued before this change.
+    sqlx::query(
+        "UPDATE users SET password_hash = ?, token_valid_after = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(hash)
+    .bind(now())
+    .bind(now())
+    .bind(id)
+    .execute(&state.pool)
+    .await?;
     Ok(ok_json())
 }
 
@@ -659,17 +678,19 @@ pub async fn list_groups(
 }
 
 async fn set_group_members(pool: &SqlitePool, gid: i64, ids: &[i64]) -> Result<(), ApiError> {
-    sqlx::query("DELETE FROM group_members WHERE group_id = ?").bind(gid).execute(pool).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM group_members WHERE group_id = ?").bind(gid).execute(&mut tx).await?;
     for uid in ids {
-        let exists = sqlx::query("SELECT 1 FROM users WHERE id = ?").bind(uid).fetch_optional(pool).await?;
+        let exists = sqlx::query("SELECT 1 FROM users WHERE id = ?").bind(uid).fetch_optional(&mut tx).await?;
         if exists.is_some() {
             sqlx::query("INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?, ?)")
                 .bind(gid)
                 .bind(uid)
-                .execute(pool)
+                .execute(&mut tx)
                 .await?;
         }
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -749,10 +770,12 @@ pub async fn delete_group(
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, ApiError> {
     let _admin = auth::require_admin(&state.pool, &state.jwt_secret, &headers).await?;
-    sqlx::query("DELETE FROM group_members WHERE group_id = ?").bind(id).execute(&state.pool).await?;
-    sqlx::query("DELETE FROM ab_shares WHERE subject_type = 'group' AND subject_id = ?").bind(id).execute(&state.pool).await?;
-    sqlx::query("UPDATE devices SET group_id = NULL WHERE group_id = ?").bind(id).execute(&state.pool).await?;
-    let res = sqlx::query("DELETE FROM groups WHERE id = ?").bind(id).execute(&state.pool).await?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("DELETE FROM group_members WHERE group_id = ?").bind(id).execute(&mut tx).await?;
+    sqlx::query("DELETE FROM ab_shares WHERE subject_type = 'group' AND subject_id = ?").bind(id).execute(&mut tx).await?;
+    sqlx::query("UPDATE devices SET group_id = NULL WHERE group_id = ?").bind(id).execute(&mut tx).await?;
+    let res = sqlx::query("DELETE FROM groups WHERE id = ?").bind(id).execute(&mut tx).await?;
+    tx.commit().await?;
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("Group not found"));
     }
@@ -1210,13 +1233,17 @@ pub async fn delete_address_book(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let _admin = auth::require_admin(&state.pool, &state.jwt_secret, &headers).await?;
-    let res = sqlx::query("DELETE FROM address_books WHERE guid = ?").bind(&guid).execute(&state.pool).await?;
+    // Delete children first, then the book itself: a failure leaves nothing
+    // dangling that references a removed address book.
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("DELETE FROM peers WHERE ab_guid = ?").bind(&guid).execute(&mut tx).await?;
+    sqlx::query("DELETE FROM tags WHERE ab_guid = ?").bind(&guid).execute(&mut tx).await?;
+    sqlx::query("DELETE FROM ab_shares WHERE ab_guid = ?").bind(&guid).execute(&mut tx).await?;
+    let res = sqlx::query("DELETE FROM address_books WHERE guid = ?").bind(&guid).execute(&mut tx).await?;
+    tx.commit().await?;
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("Address book not found"));
     }
-    sqlx::query("DELETE FROM peers WHERE ab_guid = ?").bind(&guid).execute(&state.pool).await?;
-    sqlx::query("DELETE FROM tags WHERE ab_guid = ?").bind(&guid).execute(&state.pool).await?;
-    sqlx::query("DELETE FROM ab_shares WHERE ab_guid = ?").bind(&guid).execute(&state.pool).await?;
     Ok(ok_json())
 }
 

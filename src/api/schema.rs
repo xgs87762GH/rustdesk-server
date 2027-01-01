@@ -1,11 +1,11 @@
-use hbb_common::{log, ResultType};
+use hbb_common::log;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use std::{str::FromStr, sync::Arc, time::Duration};
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '', modified_at INTEGER NOT NULL DEFAULT 0)",
-    "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', avatar TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL DEFAULT '', verifier TEXT NOT NULL DEFAULT '', status INTEGER NOT NULL DEFAULT 1, is_admin INTEGER NOT NULL DEFAULT 0, totp_secret TEXT, totp_pending TEXT, totp_enabled INTEGER NOT NULL DEFAULT 0, oidc_subject TEXT, ldap_dn TEXT, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', avatar TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL DEFAULT '', verifier TEXT NOT NULL DEFAULT '', status INTEGER NOT NULL DEFAULT 1, is_admin INTEGER NOT NULL DEFAULT 0, totp_secret TEXT, totp_pending TEXT, totp_enabled INTEGER NOT NULL DEFAULT 0, oidc_subject TEXT, ldap_dn TEXT, token_valid_after INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oidc ON users(oidc_subject) WHERE oidc_subject IS NOT NULL",
     "CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS group_members (group_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (group_id, user_id))",
@@ -25,6 +25,7 @@ const SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_oidc_states_code ON oidc_states(code)",
     "CREATE TABLE IF NOT EXISTS totp_recovery (user_id INTEGER NOT NULL, code_hash TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, code_hash))",
         "CREATE TABLE IF NOT EXISTS switch_grants (id TEXT NOT NULL, verifier_hash TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (id, verifier_hash))",
+    "CREATE TABLE IF NOT EXISTS revoked_tokens (jti TEXT PRIMARY KEY, expires_at INTEGER NOT NULL DEFAULT 0)",
 ];
 
 pub struct DbInit {
@@ -53,6 +54,7 @@ pub async fn init_db(path: &str) -> Result<(SqlitePool, DbInit), String> {
         "ALTER TABLE oidc_states ADD COLUMN code TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE oidc_states ADD COLUMN nonce TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE oidc_states ADD COLUMN code_verifier TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN token_valid_after INTEGER NOT NULL DEFAULT 0",
     ] {
         if let Err(err) = sqlx::query(sql).execute(&pool).await {
             let msg = err.to_string();
@@ -95,7 +97,10 @@ pub async fn init_db(path: &str) -> Result<(SqlitePool, DbInit), String> {
                 generated = Some(p.clone());
                 p
             });
-        let hash = bcrypt::hash(password, 10).map_err(|e| e.to_string())?;
+        let hash = hbb_common::tokio::task::spawn_blocking(move || bcrypt::hash(password, 10))
+            .await
+            .map_err(|e| format!("password task failed: {e}"))?
+            .map_err(|e| format!("password hash failed: {e}"))?;
         sqlx::query("INSERT INTO users (name, display_name, password_hash, status, is_admin, verifier, email, created_at, updated_at) VALUES ('admin', 'Administrator', ?, 1, 1, '', '', ?, ?)")
             .bind(hash)
             .bind(now)

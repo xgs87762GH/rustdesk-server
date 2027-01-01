@@ -64,6 +64,11 @@
     });
   }
   function logout() {
+    // Best-effort server-side revocation of the presented token, then clear
+    // the local session regardless of the outcome.
+    if (S.token) {
+      try { fetch(API_BASE + '/api/logout', { method: 'POST', headers: { 'Authorization': 'Bearer ' + S.token } }); } catch (e) {}
+    }
     localStorage.removeItem(TOKEN_KEY); S.token = ''; S.me = null; S.book = null;
     renderLogin();
   }
@@ -360,7 +365,7 @@
     });
   }
 
-+  function setupUser2faModal(user) {
+  function setupUser2faModal(user) {
     api('/api/admin/users/' + user.id + '/2fa/setup', { method: 'POST' }).then(function (d) {
       var m = openModal(
         '<h3>为用户 ' + esc(user.name) + ' 启用 2FA</h3>' +

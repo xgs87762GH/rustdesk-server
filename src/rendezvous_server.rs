@@ -61,13 +61,9 @@ type RelayServers = Vec<String>;
 static API_RELAY_SERVERS: OnceLock<RwLock<RelayServers>> = OnceLock::new();
 
 pub(crate) fn set_api_relay_servers(servers: RelayServers) {
-    let store = match API_RELAY_SERVERS.get() {
-        Some(lock) => lock,
-        None => {
-            let lock = API_RELAY_SERVERS.get_or_init(|| RwLock::new(servers));
-            return;
-        }
-    };
+    // Always write through the lock: get_or_init alone would drop the caller's
+    // list whenever another thread won the initialization race.
+    let store = API_RELAY_SERVERS.get_or_init(|| RwLock::new(Vec::new()));
     match store.write() {
         Ok(mut guard) => *guard = servers,
         Err(poisoned) => *poisoned.into_inner() = servers,
@@ -365,11 +361,14 @@ impl RendezvousServer {
         loop {
             tokio::select! {
                 _ = timer_check_relay.tick() => {
-                    if self.relay_servers0.len() > 1 {
-                        let rs = self.relay_servers0.clone();
+                    // Health-check the active relay list (API-configured relays
+                    // when present, otherwise the CLI list); the surviving
+                    // subset lands in self.relay_servers via Data::RelayServers.
+                    let active = active_relay_servers(&self.relay_servers0);
+                    if active.len() > 1 {
                         let tx = self.tx.clone();
                         tokio::spawn(async move {
-                            check_relay_servers(rs, tx).await;
+                            check_relay_servers(Arc::new(active), tx).await;
                         });
                     }
                 }
@@ -1058,7 +1057,23 @@ impl RendezvousServer {
     }
 
     fn get_relay_server(&self, _pa: IpAddr, _pb: IpAddr) -> String {
-        let servers = active_relay_servers(self.relay_servers.as_ref());
+        // CLI mode: self.relay_servers already carries the health-checked
+        // subset of the CLI list. API mode: prefer the API relays that are
+        // still alive (self.relay_servers is refreshed by the same health
+        // check); keep the full API list as a fallback so a transient probe
+        // failure cannot blackhole relaying entirely.
+        let api = api_relay_servers();
+        let servers = if api.is_empty() {
+            self.relay_servers.as_ref().clone()
+        } else {
+            let alive: RelayServers = self
+                .relay_servers
+                .iter()
+                .filter(|r| api.contains(r))
+                .cloned()
+                .collect();
+            if alive.is_empty() { api } else { alive }
+        };
         if servers.is_empty() {
             return "".to_owned();
         } else if servers.len() == 1 {

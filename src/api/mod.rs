@@ -8,7 +8,12 @@ pub mod web;
 
 use axum::{
     body::Bytes,
-    http::StatusCode,
+    extract::ConnectInfo,
+    http::{
+        header::{AUTHORIZATION, CONTENT_TYPE},
+        HeaderValue, Method, Request, StatusCode,
+    },
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{any, get, post, put},
     Extension, Json, Router,
@@ -23,7 +28,82 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+/// Optional CORS whitelist for cross-origin console deployments, e.g.
+/// `RUSTDESK_API_CORS_ORIGINS=https://console.example.com,https://rd.example.com`
+/// (comma-separated, scheme included). Unset or empty keeps the API
+/// same-origin only: the console is served by this server itself and native
+/// clients do not use CORS, so no CORS headers are needed by default.
+fn cors_layer() -> Option<CorsLayer> {
+    let raw = std::env::var("RUSTDESK_API_CORS_ORIGINS").unwrap_or_default();
+    let mut origins = Vec::new();
+    let mut invalid = Vec::new();
+    for item in raw.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        match item.parse::<HeaderValue>() {
+            Ok(v) => origins.push(v),
+            Err(_) => invalid.push(item.to_owned()),
+        }
+    }
+    if origins.is_empty() {
+        if !invalid.is_empty() {
+            hbb_common::log::warn!("Ignoring invalid RUSTDESK_API_CORS_ORIGINS entries: {invalid:?}");
+        }
+        return None;
+    }
+    if !invalid.is_empty() {
+        hbb_common::log::warn!("Ignoring invalid RUSTDESK_API_CORS_ORIGINS entries: {invalid:?}");
+    }
+    Some(
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(origins))
+            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+            .allow_headers([AUTHORIZATION, CONTENT_TYPE]),
+    )
+}
+
+/// Rewrites the client-IP headers based on who is talking to us: forwarded
+/// headers are only trusted from private/loopback peers (a local reverse
+/// proxy); a public peer cannot spoof its client IP for rate limiting and
+/// audit logs.
+async fn sanitize_forwarded_ip(
+    mut req: Request<axum::body::Body>,
+    next: Next<axum::body::Body>,
+) -> Response {
+    // ConnectInfo is injected by into_make_service_with_connect_info. If it
+    // is ever missing (e.g. the router mounted behind a different server),
+    // fail closed: treat the peer as untrusted.
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    if !peer_ip.map(is_trusted_proxy).unwrap_or(false) {
+        let headers = req.headers_mut();
+        headers.remove("x-real-ip");
+        headers.remove("x-forwarded-for");
+        if let Some(ip) = peer_ip.and_then(|ip| ip.to_string().parse().ok()) {
+            headers.insert("x-real-ip", ip);
+        }
+    }
+    next.run(req).await
+}
+
+/// A reverse proxy in front of us is expected to be on the same host or in a
+/// private network. IPv4-mapped IPv6 peers are normalized first; IPv6 ULA
+/// (fc00::/7) and link-local are treated as untrusted.
+fn is_trusted_proxy(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_loopback() || v4.is_private(),
+            None => v6.is_loopback(),
+        },
+    }
+}
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -123,7 +203,7 @@ pub fn ok_json() -> Json<Value> {
 }
 
 pub fn router(state: ApiState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/api/login", post(client::login))
         .route("/api/login-options", get(client::login_options))
         .route("/api/logout", post(client::logout))
@@ -193,7 +273,13 @@ pub fn router(state: ApiState) -> Router {
         .route("/favicon.ico", get(web::favicon))
         .fallback(any(api_not_found))
         .layer(Extension(state))
-        .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn(sanitize_forwarded_ip));
+    // CORS is applied only when a whitelist is configured; same-origin usage
+    // (console served by this server) needs no CORS headers at all.
+    match cors_layer() {
+        Some(cors) => router.layer(cors),
+        None => router,
+    }
 }
 
 async fn api_not_found() -> ApiError {
@@ -213,6 +299,9 @@ pub fn spawn_from_args() -> hbb_common::ResultType<()> {
     tokio::spawn(async move {
         if let Err(err) = serve(bind, port, db).await {
             hbb_common::log::error!("API server failed: {err}");
+            // Flush before exiting: process::exit skips destructors, so an
+            // unflushed error message would be lost.
+            hbb_common::log::logger().flush();
             std::process::exit(1);
         }
     });
@@ -235,7 +324,7 @@ pub async fn serve(bind: IpAddr, port: u16, db: String) -> Result<(), String> {
     hbb_common::log::info!("API server listening on http://{addr}");
     axum::Server::from_tcp(listener)
         .map_err(|e| format!("API server: {e}"))?
-        .serve(app.into_make_service())
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .map_err(|e| format!("API server: {e}"))
 }

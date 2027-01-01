@@ -229,13 +229,27 @@ pub async fn auth_query(
     Extension(state): Extension<ApiState>,
     Query(q): Query<AuthQuery>,
 ) -> Json<Value> {
-    if q.code.trim().is_empty() {
+    let code = q.code.trim().to_owned();
+    if code.is_empty() {
         return inner_error("No authed oidc is found");
     }
-    let row = match sqlx::query("SELECT state, device_id, device_uuid, completed_body, created_at FROM oidc_states WHERE code = ?")
-        .bind(q.code.trim())
-        .fetch_optional(&state.pool)
-        .await
+    let id = q.id.trim().to_owned();
+    let uuid = q.uuid.trim().to_owned();
+    // Consume the one-time completed state atomically (single DELETE ...
+    // RETURNING) so a code can never be redeemed twice, and require the
+    // stored device binding to match the request (an omitted id/uuid must
+    // not bypass the check when the flow recorded one).
+    let row = match sqlx::query_as::<_, (String,)>(
+        "DELETE FROM oidc_states WHERE code = ? AND completed_body IS NOT NULL \
+         AND (device_id = ? OR device_id = '') \
+         AND (device_uuid = ? OR device_uuid = '') \
+         RETURNING completed_body",
+    )
+    .bind(&code)
+    .bind(&id)
+    .bind(&uuid)
+    .fetch_optional(&state.pool)
+    .await
     {
         Ok(Some(row)) => row,
         Ok(None) => return inner_error("No authed oidc is found"),
@@ -244,25 +258,7 @@ pub async fn auth_query(
             return inner_error("OIDC login failed");
         }
     };
-    let completed: Option<String> = row.try_get("completed_body").ok().flatten();
-    if completed.is_none() {
-        return inner_error("No authed oidc is found");
-    }
-    let stored_id: String = row.try_get("device_id").unwrap_or_default();
-    let stored_uuid: String = row.try_get("device_uuid").unwrap_or_default();
-    if (!stored_uuid.is_empty() && !q.uuid.is_empty() && stored_uuid != q.uuid.trim())
-        || (!stored_id.is_empty() && !q.id.is_empty() && stored_id != q.id.trim())
-    {
-        return inner_error("No authed oidc is found");
-    }
-    if let Some(body) = completed {
-        let _ = sqlx::query("DELETE FROM oidc_states WHERE code = ?")
-            .bind(q.code.trim())
-            .execute(&state.pool)
-            .await;
-        return Json(json!({ "body": body }));
-    }
-    inner_error("No authed oidc is found")
+    Json(json!({ "body": row.0 }))
 }
 
 #[derive(Deserialize, Default)]
