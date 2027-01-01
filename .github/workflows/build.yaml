@@ -113,7 +113,13 @@ jobs:
           Add-MpPreference -ExclusionPath 'C:\hostedtoolcache'
           Get-MpPreference | Select-Object DisableRealtimeMonitoring, ExclusionPath | Format-List
 
+      # Do not restore cached target artifacts on Windows: rust-cache@v2 can
+      # revive a sqlx-macros proc-macro .dll built by an incompatible runner /
+      # toolchain, causing LoadLibraryExW os error 1114 on `sqlx`. Caching the
+      # downloaded crates alone avoids the stale DLL while keeping downloads fast.
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
 
       - name: Build
         env:
