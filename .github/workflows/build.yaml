@@ -51,8 +51,9 @@ jobs:
           submodules: recursive
 
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: rustfmt
           targets: ${{ matrix.job.target }}
 
@@ -93,8 +94,11 @@ jobs:
           submodules: recursive
 
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@stable
+        # Pin to 1.100.1: rustc 1.101.0 produces a sqlx-macros 0.6 proc-macro
+        # DLL that fails LoadLibraryExW (os error 1114) on Windows runners.
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: rustfmt
           targets: x86_64-pc-windows-msvc
 
