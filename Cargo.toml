@@ -31,7 +31,7 @@ whoami = "1.2"
 base64 = "0.13"
 axum = { version = "0.5", features = ["headers"] }
 http-body = "0.4"
-sqlx = { version = "0.6", features = [ "runtime-tokio-rustls", "sqlite", "macros", "chrono", "json" ] }
+sqlx = { version = "0.6", features = [ "runtime-tokio-rustls", "sqlite", "chrono", "json" ] }
 deadpool = "0.8"
 async-trait = "0.1"
 async-speed-limit = { git = "https://github.com/open-trade/async-speed-limit" }
@@ -73,10 +73,6 @@ reqwest = { version = "0.12", features = ["socks", "json", "rustls-tls", "rustls
 
 [build-dependencies]
 hbb_common = { path = "libs/hbb_common" }
-# sqlx-macros 0.6 uses syn 1 with default-features disabled and only the "full"
-# feature, which does not enable syn's parser. Enable the syn 1 parser features
-# explicitly so feature unification covers the proc-macro build.
-syn = { version = "1.0", default-features = false, features = ["derive", "parsing", "printing", "clone-impls", "proc-macro", "full"] }
 
 # hbb_common pulls in tokio-native-tls -> native-tls -> openssl-sys on Linux,
 # and the cross musl images ship no OpenSSL for the target, so the CI cross
